@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from hospital_care_guide.pipelines.fee_verifier import reconcile_fee_verification
+from hospital_care_guide.schemas.entities import TrackBPublicSummary
 from hospital_care_guide.schemas.hospital_fees import (
     FeeVerificationReport,
     HospitalFeeExtraction,
@@ -41,109 +42,11 @@ VERDICT_SORT_ORDER = {
 }
 
 
-def _parse_int(text: str) -> int:
-    digits = re.sub(r"[^\d]", "", text)
-    return int(digits) if digits else 0
-
-
-def _parse_track_b_report(
-    report_path: Path,
-    companies_path: Path | None = None,
-) -> dict[str, Any]:
-    """解析已去個資的 Markdown 報告，避免直接讀取含自然人 ID 的本地原始群組 JSON。"""
-    result: dict[str, Any] = {
-        "cluster_count": 0,
-        "multi_entity_clusters": 0,
-        "total_award_amount_ntd": 0,
-        "enriched_registry_count": 0,
-        "entity_types": {
-            "company": 0,
-            "business": 0,
-            "cooperative": 0,
-            "other": 0,
-        },
-        "wda_statuses": {
-            "licensed_matched": 0,
-            "unmatched_non_broker": 0,
-            "unmatched_company": 0,
-        },
-        "top_vendors": [],
-        "cross_track_highlights": [
-            {
-                "hospital_id": "vghtpe",
-                "hospital_name": "臺北榮民總醫院",
-                "source_label": "115.02.01 官方照服員申請辦法 PDF",
-                "vendors": [
-                    {
-                        "pdf_name": "仁光照顧服務勞動社（中正樓）",
-                        "tender_name": "有限責任臺北市仁光照顧服務勞動合作社",
-                        "note": "同時出現於公開看護標案（4 標）",
-                    },
-                    {
-                        "pdf_name": "萬洲通國際企業股份有限公司（思源樓等四棟）",
-                        "tender_name": "萬洲通國際企業股份有限公司",
-                        "note": "同時名列公開標案前 3 大得標廠商（18 標，NT$ 150,900,000）",
-                    },
-                ],
-            }
-        ],
-        "manual_review_candidates": [
-            {
-                "group": "忻安企業社",
-                "status": "未自動合併（待人工覆核）",
-                "detail": "橫跨兩組統一編號（00626079、85493271），系統保守拒絕單憑同名合併衝突統編；實務需確認屬歇業重設或同名不同業主。",
-            },
-            {
-                "group": "惟心有限公司 / 有限責任新北市惟心照護服務勞動合作社",
-                "status": "保守未合併（待人工覆核）",
-                "detail": "兩者皆剝出相同詞幹「惟心」，但合作社欠缺公開代表人資料且詞幹僅 2 字，系統拒絕自動合併以避免誤併。",
-            },
-            {
-                "group": "日寶事業有限公司 / 社團法人日寶長期照護社會福利事業協會",
-                "status": "跨組織型態並列（待人工覆核）",
-                "detail": "相同品牌同時以營利公司（28105167）與社團法人協會（82538084）出現於看護相關標案。",
-            },
-        ],
-    }
-
-    if companies_path and companies_path.exists():
-        raw_comp = json.loads(companies_path.read_text(encoding="utf-8"))
-        result["enriched_registry_count"] = len(raw_comp) if isinstance(raw_comp, (dict, list)) else 0
-
-    if not report_path.exists():
-        return result
-
-    lines = report_path.read_text(encoding="utf-8").splitlines()
-    for line in lines:
-        if m := re.search(r"群組總數：\*\*(\d+)\*\*", line):
-            result["cluster_count"] = int(m.group(1))
-        elif m := re.search(r"多實體／別名合併群組：\*\*(\d+)\*\*", line):
-            result["multi_entity_clusters"] = int(m.group(1))
-        elif m := re.search(r"標案總金額合計：\*\*NT\$\s*([\d,]+)\*\*", line):
-            result["total_award_amount_ntd"] = _parse_int(m.group(1))
-        elif m := re.match(r"^\|\s*`(company|business|cooperative|other)`\s*\|\s*(\d+)\s*\|$", line):
-            result["entity_types"][m.group(1)] = int(m.group(2))
-        elif m := re.match(
-            r"^\|\s*`(licensed_matched|unmatched_non_broker|unmatched_company)`\s*\|\s*(\d+)\s*\|",
-            line,
-        ):
-            result["wda_statuses"][m.group(1)] = int(m.group(2))
-        elif m := re.match(
-            r"^\|\s*([^|]+?)\s*\|\s*`([^`]+)`\s*\|\s*`([^`]+)`\s*\|\s*(\d+)\s*\|\s*([\d,]+)\s*\|\s*`([^`]+)`\s*\|$",
-            line,
-        ):
-            result["top_vendors"].append(
-                {
-                    "name": m.group(1).strip(),
-                    "entity_type": m.group(2).strip(),
-                    "tax_id": m.group(3).strip(),
-                    "tender_count": int(m.group(4)),
-                    "total_award_amount_ntd": _parse_int(m.group(5)),
-                    "wda_status": m.group(6).strip(),
-                }
-            )
-
-    return result
+def _load_track_b_public_summary(summary_path: Path) -> TrackBPublicSummary:
+    """以嚴格 Pydantic 契約載入去個資公開摘要，取代脆弱的 Markdown 正則反解析。"""
+    return TrackBPublicSummary.model_validate_json(
+        summary_path.read_text(encoding="utf-8")
+    )
 
 
 def _sanitize_evidence(evidence: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -165,8 +68,7 @@ def _sanitize_evidence(evidence: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def build_site_payload(
     targets_path: Path = Path("src/hospital_care_guide/workflows/hospital_targets.json"),
     fees_dir: Path = Path("data/processed/hospital_fees"),
-    report_path: Path = Path("data/processed/entity_resolution_report.md"),
-    companies_path: Path = Path("data/processed/companies.json"),
+    track_b_summary_path: Path = Path("data/processed/track_b_public_summary.json"),
 ) -> dict[str, Any]:
     """組裝靜態網站所需的去識別化 JSON 資料。"""
     targets = json.loads(targets_path.read_text(encoding="utf-8"))
@@ -263,18 +165,19 @@ def build_site_payload(
         key=lambda h: (VERDICT_SORT_ORDER.get(h["verdict"], 9), h["county"], h["name"])
     )
 
-    track_b = _parse_track_b_report(report_path, companies_path)
-    cross_by_hospital: dict[str, list[dict[str, str]]] = {}
-    for highlight in track_b.get("cross_track_highlights", []):
-        h_id = highlight.get("hospital_id")
-        if h_id:
-            cross_by_hospital[h_id] = highlight.get("vendors", [])
+    track_b_summary = _load_track_b_public_summary(track_b_summary_path)
+    cross_by_hospital = {
+        highlight.hospital_id: [v.model_dump() for v in highlight.vendors]
+        for highlight in track_b_summary.cross_track_highlights
+        if highlight.hospital_id
+    }
 
     for hospital in hospitals:
         hospital["cross_track_vendors"] = cross_by_hospital.get(hospital["hospital_id"], [])
 
     covered = sum(1 for h in hospitals if h["status"] == "covered")
     verified = sum(1 for h in hospitals if h["verdict"] == "verified")
+    track_b = track_b_summary.model_dump()
 
     return {
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
@@ -282,8 +185,8 @@ def build_site_payload(
             "total_target_hospitals": len(hospitals),
             "covered_hospitals": covered,
             "verified_hospitals": verified,
-            "track_b_clusters": track_b["cluster_count"],
-            "track_b_total_award_ntd": track_b["total_award_amount_ntd"],
+            "track_b_clusters": track_b_summary.cluster_count,
+            "track_b_total_award_ntd": track_b_summary.total_award_amount_ntd,
         },
         "hospitals": hospitals,
         "track_b": track_b,
@@ -347,13 +250,12 @@ def build_static_site(
     output_dir: Path = Path("site/dist"),
     targets_path: Path = Path("src/hospital_care_guide/workflows/hospital_targets.json"),
     fees_dir: Path = Path("data/processed/hospital_fees"),
-    report_path: Path = Path("data/processed/entity_resolution_report.md"),
-    companies_path: Path = Path("data/processed/companies.json"),
+    track_b_summary_path: Path = Path("data/processed/track_b_public_summary.json"),
 ) -> dict[str, Any]:
     """於暫存目錄建置並完成 fail-closed 隱私掃描，通過後才原子切換至目標目錄。"""
     target = _validate_output_dir(
         output_dir,
-        protected_paths=[targets_path, fees_dir, report_path, companies_path, ASSETS_DIR],
+        protected_paths=[targets_path, fees_dir, track_b_summary_path, ASSETS_DIR],
     )
     target.parent.mkdir(parents=True, exist_ok=True)
     stage_dir = Path(tempfile.mkdtemp(prefix=".site_stage_", dir=target.parent))
@@ -366,8 +268,7 @@ def build_static_site(
         payload = build_site_payload(
             targets_path=targets_path,
             fees_dir=fees_dir,
-            report_path=report_path,
-            companies_path=companies_path,
+            track_b_summary_path=track_b_summary_path,
         )
         data_dir = stage_dir / "data"
         data_dir.mkdir(parents=True, exist_ok=True)

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from hospital_care_guide.site_builder import (
     assert_no_privacy_leaks,
@@ -101,3 +102,23 @@ def test_build_static_site_allows_rebuild_with_marker_file(tmp_path: Path) -> No
     build_static_site(output_dir=out)
     assert (out / ".hcg-site-marker").is_file()
     assert (out / "data" / "site_data.json").is_file()
+
+
+def test_build_static_site_rejects_invalid_or_missing_track_b_summary(
+    tmp_path: Path,
+) -> None:
+    missing = tmp_path / "missing_summary.json"
+    out_missing = tmp_path / "out_missing"
+    with pytest.raises(FileNotFoundError):
+        build_static_site(output_dir=out_missing, track_b_summary_path=missing)
+    assert not out_missing.exists()
+
+    invalid = tmp_path / "invalid_summary.json"
+    invalid.write_text(
+        json.dumps({"cluster_count": 1, "representatives": ["機密姓名"]}),
+        encoding="utf-8",
+    )
+    out_invalid = tmp_path / "out_invalid"
+    with pytest.raises(ValidationError):
+        build_static_site(output_dir=out_invalid, track_b_summary_path=invalid)
+    assert not out_invalid.exists()

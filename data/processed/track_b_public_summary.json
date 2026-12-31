@@ -1,0 +1,176 @@
+{
+  "schema_version": "1.0",
+  "cluster_count": 242,
+  "multi_entity_clusters": 0,
+  "total_award_amount_ntd": 2889894398,
+  "enriched_registry_count": 42,
+  "entity_types": {
+    "company": 36,
+    "business": 23,
+    "cooperative": 7,
+    "other": 176
+  },
+  "wda_statuses": {
+    "licensed_matched": 0,
+    "unmatched_non_broker": 206,
+    "unmatched_company": 36
+  },
+  "top_vendors": [
+    {
+      "name": "慈惠實業有限公司",
+      "entity_type": "company",
+      "tax_id": "16882556",
+      "tender_count": 12,
+      "total_award_amount_ntd": 1662014219,
+      "wda_status": "unmatched_company"
+    },
+    {
+      "name": "護康人力資源管理顧問有限公司",
+      "entity_type": "company",
+      "tax_id": "90266563",
+      "tender_count": 3,
+      "total_award_amount_ntd": 699098400,
+      "wda_status": "unmatched_company"
+    },
+    {
+      "name": "萬洲通國際企業股份有限公司",
+      "entity_type": "company",
+      "tax_id": "53558292",
+      "tender_count": 18,
+      "total_award_amount_ntd": 150900000,
+      "wda_status": "unmatched_company"
+    },
+    {
+      "name": "泓福企業行",
+      "entity_type": "business",
+      "tax_id": "88957598",
+      "tender_count": 1,
+      "total_award_amount_ntd": 86517999,
+      "wda_status": "unmatched_non_broker"
+    },
+    {
+      "name": "衛生福利部彰化醫院",
+      "entity_type": "other",
+      "tax_id": "58920119",
+      "tender_count": 10,
+      "total_award_amount_ntd": 31428000,
+      "wda_status": "unmatched_non_broker"
+    },
+    {
+      "name": "力豪企業社",
+      "entity_type": "business",
+      "tax_id": "50748636",
+      "tender_count": 6,
+      "total_award_amount_ntd": 30596418,
+      "wda_status": "unmatched_non_broker"
+    },
+    {
+      "name": "幸福家企業有限公司",
+      "entity_type": "company",
+      "tax_id": "91029717",
+      "tender_count": 6,
+      "total_award_amount_ntd": 30176000,
+      "wda_status": "unmatched_company"
+    },
+    {
+      "name": "惟心有限公司",
+      "entity_type": "company",
+      "tax_id": "66702018",
+      "tender_count": 1,
+      "total_award_amount_ntd": 29784000,
+      "wda_status": "unmatched_company"
+    },
+    {
+      "name": "財團法人高雄市華仁社會福利慈善事業基金會",
+      "entity_type": "other",
+      "tax_id": "69807000",
+      "tender_count": 1,
+      "total_award_amount_ntd": 26422000,
+      "wda_status": "unmatched_non_broker"
+    },
+    {
+      "name": "有限責任新北市全人長照服務勞動合作社",
+      "entity_type": "cooperative",
+      "tax_id": "87359644",
+      "tender_count": 3,
+      "total_award_amount_ntd": 21024000,
+      "wda_status": "unmatched_non_broker"
+    },
+    {
+      "name": "宏佑企業社",
+      "entity_type": "business",
+      "tax_id": "85959158",
+      "tender_count": 6,
+      "total_award_amount_ntd": 19943140,
+      "wda_status": "unmatched_non_broker"
+    },
+    {
+      "name": "慈心企業社",
+      "entity_type": "business",
+      "tax_id": "17915387",
+      "tender_count": 2,
+      "total_award_amount_ntd": 14920000,
+      "wda_status": "unmatched_non_broker"
+    },
+    {
+      "name": "君安實業",
+      "entity_type": "business",
+      "tax_id": "10883213",
+      "tender_count": 6,
+      "total_award_amount_ntd": 11764025,
+      "wda_status": "unmatched_non_broker"
+    },
+    {
+      "name": "崇恩行",
+      "entity_type": "business",
+      "tax_id": "19533012",
+      "tender_count": 3,
+      "total_award_amount_ntd": 11173700,
+      "wda_status": "unmatched_non_broker"
+    },
+    {
+      "name": "立信人力資源有限公司",
+      "entity_type": "company",
+      "tax_id": "53928794",
+      "tender_count": 2,
+      "total_award_amount_ntd": 9469680,
+      "wda_status": "unmatched_company"
+    }
+  ],
+  "cross_track_highlights": [
+    {
+      "hospital_id": "vghtpe",
+      "hospital_name": "臺北榮民總醫院",
+      "source_label": "115.02.01 官方照服員申請辦法 PDF",
+      "vendors": [
+        {
+          "pdf_name": "仁光照顧服務勞動社（中正樓）",
+          "tender_name": "有限責任臺北市仁光照顧服務勞動合作社",
+          "note": "同時出現於公開看護標案（4 標）"
+        },
+        {
+          "pdf_name": "萬洲通國際企業股份有限公司（思源樓等四棟）",
+          "tender_name": "萬洲通國際企業股份有限公司",
+          "note": "同時名列公開標案前 3 大得標廠商（18 標，NT$ 150,900,000）"
+        }
+      ]
+    }
+  ],
+  "manual_review_candidates": [
+    {
+      "group": "忻安企業社",
+      "status": "未自動合併（待人工覆核）",
+      "detail": "橫跨兩組統一編號（00626079、85493271），系統保守拒絕單憑同名合併衝突統編；實務需確認屬歇業重設或同名不同業主。"
+    },
+    {
+      "group": "惟心有限公司 / 有限責任新北市惟心照護服務勞動合作社",
+      "status": "保守未合併（待人工覆核）",
+      "detail": "兩者皆剝出相同詞幹「惟心」，但合作社欠缺公開代表人資料且詞幹僅 2 字，系統拒絕自動合併以避免誤併。"
+    },
+    {
+      "group": "日寶事業有限公司 / 社團法人日寶長期照護社會福利事業協會",
+      "status": "跨組織型態並列（待人工覆核）",
+      "detail": "相同品牌同時以營利公司（28105167）與社團法人協會（82538084）出現於看護相關標案。"
+    }
+  ]
+}

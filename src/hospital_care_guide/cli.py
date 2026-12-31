@@ -23,10 +23,12 @@ from hospital_care_guide.pipelines.fee_verifier import (
     run_deterministic_fee_checks,
 )
 from hospital_care_guide.pipelines.judgment_triage import prefilter_judgment
+from hospital_care_guide.pipelines.track_b_summary import build_track_b_public_summary
 from hospital_care_guide.schemas.entities import (
     CanonicalEntityCluster,
     CompanyRecord,
     TenderAward,
+    TrackBPublicSummary,
 )
 from hospital_care_guide.schemas.hospital_fees import (
     FeeVerificationReport,
@@ -182,10 +184,15 @@ def resolve_entities_cmd(
         Path("data/processed/entity_resolution_report.md"),
         help="輸出的 Markdown 摘要報告路徑",
     ),
+    output_public_summary: Optional[Path] = typer.Option(
+        None,
+        help="選填：輸出的去個資公開摘要 JSON 路徑（預設僅於輸出預設分群路徑時更新 data/processed/track_b_public_summary.json）",
+    ),
 ) -> None:
-    """執行跨資料集實體對齊，並產出可解釋分群與報告。"""
+    """執行跨資料集實體對齊，並產出可解釋分群、報告與去個資公開摘要 JSON。"""
     awards = _load_awards(awards_file)
     default_local = Path("data/processed/companies_local.json")
+    default_clusters_output = Path("data/processed/entity_clusters.json")
     resolved_companies_file = (
         companies_file
         if companies_file is not None
@@ -203,11 +210,47 @@ def resolve_entities_cmd(
     output_report.parent.mkdir(parents=True, exist_ok=True)
     output_report.write_text(render_entity_report_markdown(clusters), encoding="utf-8")
 
+    # 與 enrich-companies 採相同安全預設：改寫自訂 --output-json 時不可覆寫專案公開摘要快照。
+    target_public_summary = (
+        output_public_summary
+        if output_public_summary is not None
+        else (
+            Path("data/processed/track_b_public_summary.json")
+            if output_json == default_clusters_output
+            else None
+        )
+    )
+    if target_public_summary is not None:
+        prior_highlights = []
+        prior_candidates = []
+        if target_public_summary.exists():
+            # 保留既有人工維護的跨軌亮點與複核清單，避免重跑對齊時靜默清空。
+            prior_summary = TrackBPublicSummary.model_validate_json(
+                target_public_summary.read_text(encoding="utf-8")
+            )
+            prior_highlights = prior_summary.cross_track_highlights
+            prior_candidates = prior_summary.manual_review_candidates
+
+        public_summary = build_track_b_public_summary(
+            clusters,
+            enriched_registry_count=len(companies),
+            cross_track_highlights=prior_highlights,
+            manual_review_candidates=prior_candidates,
+        )
+        target_public_summary.parent.mkdir(parents=True, exist_ok=True)
+        target_public_summary.write_text(
+            json.dumps(public_summary.model_dump(), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
     multi = sum(1 for c in clusters if len(c.tax_ids) > 1 or len(c.aliases) > 1)
     console.print(
         f"[green]已完成實體對齊：{len(clusters)} 個群組（含 {multi} 個多實體／別名合併群組）[/green]"
     )
-    console.print(f"JSON → {output_json}\nReport → {output_report}")
+    summary_line = (
+        f"\nPublic summary → {target_public_summary}" if target_public_summary is not None else ""
+    )
+    console.print(f"JSON → {output_json}\nReport → {output_report}{summary_line}")
 
 
 @app.command("prefilter-judgments")
