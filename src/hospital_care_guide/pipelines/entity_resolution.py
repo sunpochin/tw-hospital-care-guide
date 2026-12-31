@@ -5,11 +5,19 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
-from collections import Counter, defaultdict
+from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Literal
 
 from rapidfuzz import fuzz
 
+# 維持既有匯入路徑 100% 向後相容，報告產製與個資遮蔽已移至 entity_report.py。
+from hospital_care_guide.pipelines.entity_report import (
+    ROC_NATIONAL_ID_RE as ROC_NATIONAL_ID_RE,
+    _redact_personal_ids as _redact_personal_ids,
+    render_entity_report_markdown as render_entity_report_markdown,
+)
 from hospital_care_guide.schemas.entities import (
     CanonicalEntityCluster,
     CompanyRecord,
@@ -55,13 +63,6 @@ FLOOR_RE = re.compile(
     r"(?:地下[一二三四五六七八九十百\d]+(?:樓|層|F)|(?:B\d+|[一二三四五六七八九十百廿卅\d]+)[樓層F](?:之\d+)?(?:[-、之][一二三四五六七八九十百廿卅\d]+[樓層F]?)?).*$"
 )
 
-# 與 site_builder 一致採 ASCII 邊界，避免緊鄰中文字的身分證字號漏網。
-ROC_NATIONAL_ID_RE = re.compile(r"(?<![A-Za-z0-9])[A-Z][12]\d{8}(?![A-Za-z0-9])")
-
-
-def _redact_personal_ids(text: str) -> str:
-    return ROC_NATIONAL_ID_RE.sub("[REDACTED_ID]", text)
-
 COOP_PREFIX_RE = re.compile(rf"^(?:有限責任|保證責任)(?:{COUNTY_PATTERN})?")
 COUNTY_PREFIX_RE = re.compile(rf"^(?:{COUNTY_PATTERN})")
 
@@ -88,6 +89,14 @@ SHELL_SUFFIXES: tuple[tuple[str, EntityType], ...] = (
     ("商行", "business"),
     ("行號", "business"),
 )
+
+MatchMethod = Literal[
+    "exact_tax_id",
+    "normalized_name",
+    "shared_rep_and_address",
+    "shared_rep_brand",
+    "fuzzy_name_same_county",
+]
 
 
 def normalize_tw_name(name: str) -> str:
@@ -190,6 +199,61 @@ class _EntityNode:
     total_award_amount_ntd: int = 0
 
 
+@dataclass(frozen=True)
+class LinkPolicy:
+    """顯式宣告每條規則的合併政策；刻意不設預設值以防漏傳統編衝突保護。"""
+
+    method: MatchMethod
+    forbid_tax_conflict: bool
+
+
+@dataclass(frozen=True)
+class MatchCandidate:
+    left_key: str
+    right_key: str
+    score: float
+    rationale: str
+
+
+PairwiseMatcher = Callable[[_EntityNode, _EntityNode], MatchCandidate | None]
+
+
+@dataclass(frozen=True)
+class MatchRule:
+    """成對比對規則：綁定明確合併政策與純函式比對器。"""
+
+    policy: LinkPolicy
+    matcher: PairwiseMatcher
+
+
+@dataclass
+class _LinkState:
+    uf: _UnionFind
+    # 追蹤每個 Union-Find 連通分量累積的統編集合，防止缺統編節點橋接兩個不同統編。
+    component_tax_ids: dict[str, set[str]]
+    edges: list[EntityMatchEdge] = field(default_factory=list)
+
+
+# 僅憑名稱或模糊相似度不可硬併不同統編；同統編或具備共同負責人證據則允許跨統編合併。
+EXACT_TAX_ID_POLICY = LinkPolicy(method="exact_tax_id", forbid_tax_conflict=False)
+NORMALIZED_NAME_POLICY = LinkPolicy(method="normalized_name", forbid_tax_conflict=True)
+SHARED_REP_AND_ADDRESS_POLICY = LinkPolicy(
+    method="shared_rep_and_address", forbid_tax_conflict=False
+)
+SHARED_REP_BRAND_POLICY = LinkPolicy(method="shared_rep_brand", forbid_tax_conflict=False)
+FUZZY_NAME_SAME_COUNTY_POLICY = LinkPolicy(
+    method="fuzzy_name_same_county", forbid_tax_conflict=True
+)
+
+MATCH_POLICIES: tuple[LinkPolicy, ...] = (
+    EXACT_TAX_ID_POLICY,
+    NORMALIZED_NAME_POLICY,
+    SHARED_REP_AND_ADDRESS_POLICY,
+    SHARED_REP_BRAND_POLICY,
+    FUZZY_NAME_SAME_COUNTY_POLICY,
+)
+
+
 def _infer_type_from_name(name: str, hint: EntityType | None) -> EntityType:
     if hint:
         return hint
@@ -203,121 +267,130 @@ def _infer_type_from_name(name: str, hint: EntityType | None) -> EntityType:
     return "other"
 
 
-def resolve_entities(
+def _get_or_create_node(
+    nodes: dict[str, _EntityNode],
+    key: str,
+    raw_name: str,
+    tax_id: str | None = None,
+) -> _EntityNode:
+    norm = normalize_tw_name(raw_name)
+    stem, hint = strip_legal_shell(raw_name)
+    if key not in nodes:
+        nodes[key] = _EntityNode(
+            key=key,
+            display_name=raw_name.strip(),
+            norm_name=norm,
+            brand_stem=stem,
+        )
+    node = nodes[key]
+    if raw_name.strip():
+        node.aliases.add(raw_name.strip())
+    if tax_id:
+        node.tax_ids.add(tax_id)
+    if not node.entity_types and raw_name.strip():
+        node.entity_types.add(_infer_type_from_name(raw_name, hint))
+    return node
+
+
+def _apply_company_to_node(node: _EntityNode, comp: CompanyRecord) -> None:
+    node.tax_ids.add(comp.tax_id)
+    if comp.legal_name:
+        node.display_name = comp.legal_name
+        node.norm_name = normalize_tw_name(comp.legal_name)
+        stem, _ = strip_legal_shell(comp.legal_name)
+        node.brand_stem = stem
+        node.aliases.add(comp.legal_name)
+    node.entity_types.add(comp.entity_type)
+    if comp.representative:
+        node.representatives.add(normalize_tw_name(comp.representative))
+    if comp.address:
+        full_norm, building = normalize_tw_address(comp.address)
+        if full_norm:
+            node.addresses.add(comp.address.strip())
+        if building:
+            node.building_keys.add(building)
+        if county := extract_county(comp.address):
+            node.counties.add(county)
+
+
+def _build_nodes(
     awards: list[TenderAward],
-    companies: dict[str, CompanyRecord] | list[CompanyRecord],
-    wda_records: list[WdaAgencyRecord] | None = None,
-) -> list[CanonicalEntityCluster]:
-    """整合標案得標商、商工／合作社登記與勞動部評鑑名冊，產出可解釋分群。"""
-    company_map: dict[str, CompanyRecord] = (
-        {c.tax_id: c for c in companies} if isinstance(companies, list) else dict(companies)
-    )
-    wda_list = wda_records or []
+    company_map: dict[str, CompanyRecord],
+) -> dict[str, _EntityNode]:
+    """將商工登記與標案紀錄整理為正規化節點集合。"""
     nodes: dict[str, _EntityNode] = {}
-
-    def get_or_create(key: str, raw_name: str, tax_id: str | None = None) -> _EntityNode:
-        norm = normalize_tw_name(raw_name)
-        stem, hint = strip_legal_shell(raw_name)
-        if key not in nodes:
-            nodes[key] = _EntityNode(
-                key=key,
-                display_name=raw_name.strip(),
-                norm_name=norm,
-                brand_stem=stem,
-            )
-        node = nodes[key]
-        if raw_name.strip():
-            node.aliases.add(raw_name.strip())
-        if tax_id:
-            node.tax_ids.add(tax_id)
-        if not node.entity_types and raw_name.strip():
-            node.entity_types.add(_infer_type_from_name(raw_name, hint))
-        return node
-
-    def apply_company(node: _EntityNode, comp: CompanyRecord) -> None:
-        node.tax_ids.add(comp.tax_id)
-        if comp.legal_name:
-            node.display_name = comp.legal_name
-            node.norm_name = normalize_tw_name(comp.legal_name)
-            stem, _ = strip_legal_shell(comp.legal_name)
-            node.brand_stem = stem
-            node.aliases.add(comp.legal_name)
-        node.entity_types.add(comp.entity_type)
-        if comp.representative:
-            node.representatives.add(normalize_tw_name(comp.representative))
-        if comp.address:
-            full_norm, building = normalize_tw_address(comp.address)
-            if full_norm:
-                node.addresses.add(comp.address.strip())
-            if building:
-                node.building_keys.add(building)
-            if county := extract_county(comp.address):
-                node.counties.add(county)
-
     for tax_id, comp in company_map.items():
-        node = get_or_create(tax_id, comp.legal_name, tax_id)
+        node = _get_or_create_node(nodes, tax_id, comp.legal_name, tax_id)
         node.entity_types.clear()
-        apply_company(node, comp)
+        _apply_company_to_node(node, comp)
 
     for award in awards:
-        key = award.vendor_tax_id if award.vendor_tax_id else f"name:{normalize_tw_name(award.vendor_name)}"
-        node = get_or_create(key, award.vendor_name, award.vendor_tax_id)
+        key = (
+            award.vendor_tax_id
+            if award.vendor_tax_id
+            else f"name:{normalize_tw_name(award.vendor_name)}"
+        )
+        node = _get_or_create_node(nodes, key, award.vendor_name, award.vendor_tax_id)
         if award.vendor_tax_id and award.vendor_tax_id in company_map:
-            apply_company(node, company_map[award.vendor_tax_id])
+            _apply_company_to_node(node, company_map[award.vendor_tax_id])
         node.tender_count += 1
         if award.award_amount:
             node.total_award_amount_ntd += award.award_amount
+    return nodes
 
-    # 排序確保每次執行分群 ID 與主代表名稱具備確定性。
-    keys = sorted(nodes.keys())
-    uf = _UnionFind(keys)
-    # 追蹤每個 Union-Find 連通分量累積的統編集合，防止缺統編節點橋接兩個不同統編。
-    component_tax_ids: dict[str, set[str]] = {k: set(nodes[k].tax_ids) for k in keys}
-    edges: list[EntityMatchEdge] = []
 
-    def try_link(
-        a: str,
-        b: str,
-        method: EntityMatchEdge.__annotations__["method"],
-        score: float,
-        rationale: str,
-        *,
-        forbid_tax_conflict: bool = False,
-    ) -> bool:
-        ra = uf.find(a)
-        rb = uf.find(b)
-        if ra == rb:
-            return False
-        ta = component_tax_ids[ra]
-        tb = component_tax_ids[rb]
-        if forbid_tax_conflict and ta and tb and ta != tb:
-            return False
-        if uf.union(ra, rb):
-            new_root = uf.find(ra)
-            merged_tax = ta | tb
-            component_tax_ids[new_root] = merged_tax
-            edges.append(
-                EntityMatchEdge(
-                    left_key=a,
-                    right_key=b,
-                    method=method,
-                    score=round(score, 4),
-                    rationale=rationale,
-                )
-            )
-            return True
+def _try_link(state: _LinkState, candidate: MatchCandidate, policy: LinkPolicy) -> bool:
+    ra = state.uf.find(candidate.left_key)
+    rb = state.uf.find(candidate.right_key)
+    if ra == rb:
         return False
+    ta = state.component_tax_ids[ra]
+    tb = state.component_tax_ids[rb]
+    if policy.forbid_tax_conflict and ta and tb and ta != tb:
+        return False
+    if state.uf.union(ra, rb):
+        new_root = state.uf.find(ra)
+        state.component_tax_ids[new_root] = ta | tb
+        state.edges.append(
+            EntityMatchEdge(
+                left_key=candidate.left_key,
+                right_key=candidate.right_key,
+                method=policy.method,
+                score=round(candidate.score, 4),
+                rationale=candidate.rationale,
+            )
+        )
+        return True
+    return False
 
-    # 1. 同統編
+
+def _match_exact_tax_id(
+    keys: list[str],
+    nodes: dict[str, _EntityNode],
+) -> list[MatchCandidate]:
+    """規則 1：收集具相同統一編號的節點配對。"""
     tax_index: dict[str, list[str]] = defaultdict(list)
     for k in keys:
-        for tid in nodes[k].tax_ids:
+        for tid in sorted(nodes[k].tax_ids):
             tax_index[tid].append(k)
+    candidates: list[MatchCandidate] = []
     for tid, group in tax_index.items():
         for other in group[1:]:
-            try_link(group[0], other, "exact_tax_id", 1.0, f"相同統一編號 {tid}")
+            candidates.append(
+                MatchCandidate(
+                    left_key=group[0],
+                    right_key=other,
+                    score=1.0,
+                    rationale=f"相同統一編號 {tid}",
+                )
+            )
+    return candidates
 
-    # 2. 正規化名稱／別名完全相同（僅合併缺統編節點與唯一對應目標，禁止單憑同名硬併衝突統編）
+
+def _build_name_index(
+    keys: list[str],
+    nodes: dict[str, _EntityNode],
+) -> dict[str, list[str]]:
     name_index: dict[str, list[str]] = defaultdict(list)
     for k in keys:
         indexed_names = {
@@ -327,87 +400,164 @@ def resolve_entities(
         }
         for norm in sorted(indexed_names):
             name_index[norm].append(k)
+    return name_index
 
-    for norm_name, group in sorted(name_index.items()):
-        tax_roots: dict[str, str] = {}
-        taxless_keys: list[str] = []
-        for k in group:
-            root = uf.find(k)
-            if component_tax_ids[root]:
-                tax_roots.setdefault(root, k)
-            else:
-                taxless_keys.append(k)
-        # 缺統編的同名節點彼此先合併，避免重複零散標案分裂。
-        for other in taxless_keys[1:]:
-            try_link(
-                taxless_keys[0],
-                other,
-                "normalized_name",
-                0.95,
-                f"正規化名稱相同：{norm_name}",
-                forbid_tax_conflict=True,
-            )
-        # 僅當該名稱唯一對應單一統編群組時，才把缺統編節點掛入該群組。
-        if len(tax_roots) == 1 and taxless_keys:
-            tax_rep = next(iter(tax_roots.values()))
-            try_link(
-                tax_rep,
-                taxless_keys[0],
-                "normalized_name",
-                0.95,
-                f"正規化名稱相同：{norm_name}",
-                forbid_tax_conflict=True,
-            )
 
-    # 3-5. 成對檢查同負責人＋同地址、同負責人＋品牌相似、同縣市高度相似
+def _match_normalized_name_group(
+    norm_name: str,
+    group: list[str],
+    root_of: Callable[[str], str],
+    tax_ids_of: Callable[[str], frozenset[str]],
+) -> list[MatchCandidate]:
+    """規則 2：僅合併缺統編節點與唯一對應統編目標，避免跨別名橋接衝突統編。"""
+    tax_roots: dict[str, str] = {}
+    taxless_keys: list[str] = []
+    for k in group:
+        root = root_of(k)
+        if tax_ids_of(root):
+            tax_roots.setdefault(root, k)
+        else:
+            taxless_keys.append(k)
+
+    rationale = f"正規化名稱相同：{norm_name}"
+    # 缺統編的同名節點彼此先合併，避免重複零散標案分裂。
+    candidates = [
+        MatchCandidate(
+            left_key=taxless_keys[0],
+            right_key=other,
+            score=0.95,
+            rationale=rationale,
+        )
+        for other in taxless_keys[1:]
+    ]
+    # 僅當該名稱唯一對應單一統編群組時，才把缺統編節點掛入該群組。
+    if len(tax_roots) == 1 and taxless_keys:
+        tax_rep = next(iter(tax_roots.values()))
+        candidates.append(
+            MatchCandidate(
+                left_key=tax_rep,
+                right_key=taxless_keys[0],
+                score=0.95,
+                rationale=rationale,
+            )
+        )
+    return candidates
+
+
+def _match_shared_rep_and_address(
+    left: _EntityNode,
+    right: _EntityNode,
+) -> MatchCandidate | None:
+    """規則 3：同負責人且同建築物鍵（忽略里鄰與樓層差異）。"""
+    shared_reps = left.representatives & right.representatives
+    shared_buildings = left.building_keys & right.building_keys
+    if not (shared_reps and shared_buildings):
+        return None
+    rep = sorted(shared_reps)[0]
+    bldg = sorted(shared_buildings)[0]
+    return MatchCandidate(
+        left_key=left.key,
+        right_key=right.key,
+        score=0.92,
+        rationale=f"同負責人（{rep}）且同建築物（{bldg}）",
+    )
+
+
+def _match_shared_rep_brand(
+    left: _EntityNode,
+    right: _EntityNode,
+) -> MatchCandidate | None:
+    """規則 4：同負責人且核心品牌詞幹相似度達標。"""
+    shared_reps = left.representatives & right.representatives
+    if not (shared_reps and len(left.brand_stem) >= 2 and len(right.brand_stem) >= 2):
+        return None
+    ratio = fuzz.ratio(left.brand_stem, right.brand_stem)
+    if ratio < 75:
+        return None
+    rep = sorted(shared_reps)[0]
+    return MatchCandidate(
+        left_key=left.key,
+        right_key=right.key,
+        score=0.88,
+        rationale=f"同負責人（{rep}）且品牌詞幹相似度 {ratio:.0f}（{left.brand_stem} / {right.brand_stem}）",
+    )
+
+
+def _match_fuzzy_name_same_county(
+    left: _EntityNode,
+    right: _EntityNode,
+) -> MatchCandidate | None:
+    """規則 5：同縣市且品牌詞幹高度相似（實質合併仍受統編衝突保護限制）。"""
+    shared_counties = left.counties & right.counties
+    if not (shared_counties and len(left.brand_stem) >= 3 and len(right.brand_stem) >= 3):
+        return None
+    ratio = fuzz.ratio(left.brand_stem, right.brand_stem)
+    if ratio < 90:
+        return None
+    county = sorted(shared_counties)[0]
+    return MatchCandidate(
+        left_key=left.key,
+        right_key=right.key,
+        score=(ratio / 100.0) * 0.85,
+        rationale=f"同縣市（{county}）且品牌詞幹高度相似 {ratio:.0f}（{left.brand_stem} / {right.brand_stem}）",
+    )
+
+
+PAIRWISE_MATCH_RULES: tuple[MatchRule, ...] = (
+    MatchRule(policy=SHARED_REP_AND_ADDRESS_POLICY, matcher=_match_shared_rep_and_address),
+    MatchRule(policy=SHARED_REP_BRAND_POLICY, matcher=_match_shared_rep_brand),
+    MatchRule(policy=FUZZY_NAME_SAME_COUNTY_POLICY, matcher=_match_fuzzy_name_same_county),
+)
+
+
+def _apply_matching_rules(
+    keys: list[str],
+    nodes: dict[str, _EntityNode],
+) -> tuple[_UnionFind, list[EntityMatchEdge]]:
+    """依序套用 5 條具顯式合併政策的比對規則，回傳 Union-Find 與邊證據。"""
+    state = _LinkState(
+        uf=_UnionFind(keys),
+        component_tax_ids={k: set(nodes[k].tax_ids) for k in keys},
+    )
+
+    for candidate in _match_exact_tax_id(keys, nodes):
+        _try_link(state, candidate, EXACT_TAX_ID_POLICY)
+
+    # 逐名稱即時觀察當前連通分量統編，避免早一輪已掛統編的缺統編節點又在後續別名被誤判為未歸屬。
+    for norm_name, group in sorted(_build_name_index(keys, nodes).items()):
+        candidates = _match_normalized_name_group(
+            norm_name,
+            group,
+            root_of=state.uf.find,
+            tax_ids_of=lambda root: frozenset(state.component_tax_ids[root]),
+        )
+        for candidate in candidates:
+            _try_link(state, candidate, NORMALIZED_NAME_POLICY)
+
+    # 維持 pair-first 優先序：高強度規則命中即跳過同配對的較弱規則。
     for i, ka in enumerate(keys):
         na = nodes[ka]
         for kb in keys[i + 1 :]:
-            if uf.find(ka) == uf.find(kb):
+            if state.uf.find(ka) == state.uf.find(kb):
                 continue
             nb = nodes[kb]
-            shared_reps = na.representatives & nb.representatives
-            shared_buildings = na.building_keys & nb.building_keys
-            if shared_reps and shared_buildings:
-                rep = sorted(shared_reps)[0]
-                bldg = sorted(shared_buildings)[0]
-                try_link(
-                    ka,
-                    kb,
-                    "shared_rep_and_address",
-                    0.92,
-                    f"同負責人（{rep}）且同建築物（{bldg}）",
-                )
-                continue
+            for rule in PAIRWISE_MATCH_RULES:
+                candidate = rule.matcher(na, nb)
+                if candidate is not None:
+                    _try_link(state, candidate, rule.policy)
+                    break
 
-            if shared_reps and len(na.brand_stem) >= 2 and len(nb.brand_stem) >= 2:
-                ratio = fuzz.ratio(na.brand_stem, nb.brand_stem)
-                if ratio >= 75:
-                    rep = sorted(shared_reps)[0]
-                    try_link(
-                        ka,
-                        kb,
-                        "shared_rep_brand",
-                        0.88,
-                        f"同負責人（{rep}）且品牌詞幹相似度 {ratio:.0f}（{na.brand_stem} / {nb.brand_stem}）",
-                    )
-                    continue
+    return state.uf, state.edges
 
-            shared_counties = na.counties & nb.counties
-            if shared_counties and len(na.brand_stem) >= 3 and len(nb.brand_stem) >= 3:
-                ratio = fuzz.ratio(na.brand_stem, nb.brand_stem)
-                if ratio >= 90:
-                    county = sorted(shared_counties)[0]
-                    try_link(
-                        ka,
-                        kb,
-                        "fuzzy_name_same_county",
-                        (ratio / 100.0) * 0.85,
-                        f"同縣市（{county}）且品牌詞幹高度相似 {ratio:.0f}（{na.brand_stem} / {nb.brand_stem}）",
-                        forbid_tax_conflict=True,
-                    )
 
-    # 彙整每個 Union-Find 群組
+def _build_clusters(
+    keys: list[str],
+    nodes: dict[str, _EntityNode],
+    uf: _UnionFind,
+    edges: list[EntityMatchEdge],
+    wda_records: list[WdaAgencyRecord],
+) -> list[CanonicalEntityCluster]:
+    """彙整 Union-Find 分群、對齊勞動部評鑑名冊並產出確定性群組 ID。"""
     groups: dict[str, list[str]] = defaultdict(list)
     for k in keys:
         groups[uf.find(k)].append(k)
@@ -415,7 +565,7 @@ def resolve_entities(
     # 建立 WDA 索引，支援統編或正規化名稱比對
     wda_by_tax: dict[str, list[WdaAgencyRecord]] = defaultdict(list)
     wda_by_name: dict[str, list[WdaAgencyRecord]] = defaultdict(list)
-    for rec in wda_list:
+    for rec in wda_records:
         if rec.tax_id:
             wda_by_tax[rec.tax_id.strip()].append(rec)
         if norm := normalize_tw_name(rec.agency_name):
@@ -478,6 +628,7 @@ def resolve_entities(
             full_norm = normalize_tw_name(primary_node.display_name)
             digest = hashlib.sha256(full_norm.encode("utf-8")).hexdigest()[:12]
             cluster_id = f"ent_name_{digest}"
+
         clusters.append(
             CanonicalEntityCluster(
                 cluster_id=cluster_id,
@@ -503,77 +654,17 @@ def resolve_entities(
     )
 
 
-def render_entity_report_markdown(clusters: list[CanonicalEntityCluster]) -> str:
-    """產出人類好讀的實體對齊摘要報告。"""
-    type_counter: Counter[str] = Counter()
-    wda_counter: Counter[str] = Counter()
-    multi_clusters = [c for c in clusters if len(c.tax_ids) > 1 or len(c.aliases) > 1]
-
-    for c in clusters:
-        wda_counter[c.wda_status] += 1
-        for et in c.entity_types:
-            type_counter[et] += 1
-
-    lines = [
-        "# 台灣照護標案廠商實體對齊報告",
-        "",
-        f"- 群組總數：**{len(clusters)}**",
-        f"- 多實體／別名合併群組：**{len(multi_clusters)}**",
-        f"- 標案總金額合計：**NT$ {sum(c.total_award_amount_ntd for c in clusters):,}**",
-        "",
-        "## 組織型態分佈",
-        "",
-        "| 型態 | 群組數 |",
-        "| :--- | ---: |",
-    ]
-    for et in ("company", "business", "cooperative", "other"):
-        lines.append(f"| `{et}` | {type_counter.get(et, 0)} |")
-
-    lines.extend(
-        [
-            "",
-            "## 勞動部評鑑對齊狀態",
-            "",
-            "| 狀態 | 群組數 | 說明 |",
-            "| :--- | ---: | :--- |",
-            f"| `licensed_matched` | {wda_counter.get('licensed_matched', 0)} | 命中私立就服機構許可／評鑑名冊 |",
-            f"| `unmatched_non_broker` | {wda_counter.get('unmatched_non_broker', 0)} | 勞動合作社／商業行號等，本就不在外勞仲介名單 |",
-            f"| `unmatched_company` | {wda_counter.get('unmatched_company', 0)} | 一般公司，未命中本次載入之評鑑名冊 |",
-            "",
-            "## 多實體合併群組明細",
-            "",
-        ]
+def resolve_entities(
+    awards: list[TenderAward],
+    companies: dict[str, CompanyRecord] | list[CompanyRecord],
+    wda_records: list[WdaAgencyRecord] | None = None,
+) -> list[CanonicalEntityCluster]:
+    """整合標案得標商、商工／合作社登記與勞動部評鑑名冊，產出可解釋分群。"""
+    company_map: dict[str, CompanyRecord] = (
+        {c.tax_id: c for c in companies} if isinstance(companies, list) else dict(companies)
     )
-
-    if not multi_clusters:
-        lines.append("_本次樣本未發現需跨統編或跨別名合併之群組。_")
-    else:
-        for c in multi_clusters:
-            safe_name = _redact_personal_ids(c.canonical_name)
-            safe_cid = _redact_personal_ids(c.cluster_id)
-            safe_aliases = [_redact_personal_ids(a) for a in c.aliases]
-            lines.append(f"### {safe_name} (`{safe_cid}`)")
-            lines.append(f"- 統編：{', '.join(c.tax_ids) or '無'}")
-            lines.append(f"- 別名：{', '.join(safe_aliases)}")
-            lines.append(f"- 型態：{', '.join(c.entity_types)}")
-            for e in c.edges:
-                lines.append(f"  - `{e.method}` ({e.score}): {_redact_personal_ids(e.rationale)}")
-            lines.append("")
-
-    lines.extend(
-        [
-            "## 前 15 名得標廠商（依總決標金額）",
-            "",
-            "| 廠商 | 型態 | 統編 | 標案數 | 總決標金額 (NT$) | WDA 狀態 |",
-            "| :--- | :--- | :--- | ---: | ---: | :--- |",
-        ]
-    )
-    for c in clusters[:15]:
-        tax_str = ", ".join(c.tax_ids) or "—"
-        type_str = "/".join(c.entity_types)
-        safe_name = _redact_personal_ids(c.canonical_name)
-        lines.append(
-            f"| {safe_name} | `{type_str}` | `{tax_str}` | {c.tender_count} | {c.total_award_amount_ntd:,} | `{c.wda_status}` |"
-        )
-    lines.append("")
-    return "\n".join(lines)
+    nodes = _build_nodes(awards, company_map)
+    # 排序確保每次執行分群 ID 與主代表名稱具備確定性。
+    keys = sorted(nodes.keys())
+    uf, edges = _apply_matching_rules(keys, nodes)
+    return _build_clusters(keys, nodes, uf, edges, wda_records or [])
