@@ -131,24 +131,16 @@ def reconcile_and_save(hospital_id: str, bundle: dict) -> dict:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(json.dumps(bundle, ensure_ascii=False, indent=2))
 
-        # 透過專案內確定性檢核器於暫存檔整併驗證結論，成功後才原子取代正式結果。
-        code = "\n".join(
-            [
-                "import json, sys",
-                "from pathlib import Path",
-                "from hospital_care_guide.schemas.hospital_fees import HospitalFeeExtraction, FeeVerificationReport",
-                "from hospital_care_guide.pipelines.fee_verifier import reconcile_fee_verification",
-                "p = Path(sys.argv[1])",
-                "b = json.loads(p.read_text(encoding='utf-8'))",
-                "ext = HospitalFeeExtraction.model_validate(b['extraction'])",
-                "ver = FeeVerificationReport.model_validate(b['verification'])",
-                "b['verification'] = reconcile_fee_verification(ext, ver).model_dump()",
-                "p.write_text(json.dumps(b, ensure_ascii=False, indent=2), encoding='utf-8')",
-                "print(b['verification']['verdict'])",
-            ]
-        )
+        # 透過型別化模組 CLI 於暫存檔整併驗證結論，避免內嵌腳本脫離靜態檢查與測試。
         proc = subprocess.run(
-            ["uv", "run", "python", "-c", code, str(tmp_path)],
+            [
+                "uv",
+                "run",
+                "python",
+                "-m",
+                "hospital_care_guide.pipelines.fee_verifier",
+                str(tmp_path),
+            ],
             cwd=str(ROOT),
             capture_output=True,
             text=True,

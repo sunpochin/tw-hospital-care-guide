@@ -1,10 +1,13 @@
 """測試 Track A 收費表確定性檢核與 verdict 強制升級邏輯。"""
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 from hospital_care_guide.pipelines.fee_verifier import (
     persist_hospital_failure_bundle,
+    reconcile_bundle_file,
     reconcile_fee_verification,
     run_deterministic_fee_checks,
 )
@@ -111,3 +114,62 @@ def test_persist_failure_preserves_existing_verified_bundle_on_refresh_or_not_fo
     err_meta = json.loads((tmp_path / "_refresh_errors" / "demo.json").read_text(encoding="utf-8"))
     assert err_meta["preserved_verified_bundle"] is True
     assert err_meta["error"] == "WAF 阻擋"
+
+
+def test_reconcile_bundle_file_and_module_cli(tmp_path: Path) -> None:
+    bundle = {
+        "extraction": {
+            "hospital_id": "demo",
+            "hospital_name": "測試醫院",
+            "extracted_at": "2026-12-30T00:00:00Z",
+            "extractor_model": "test",
+            "fee_12h_ntd": 2800,
+            "fee_24h_ntd": 1500,
+            "evidence": [],
+        },
+        "verification": {
+            "hospital_id": "demo",
+            "verdict": "verified",
+            "verifier_model": "test",
+            "verified_at": "2026-12-30T00:00:00Z",
+            "issues": [],
+            "deterministic_warnings": [],
+            "corrected_fields": {},
+            "summary": "模擬誤判為 verified",
+        },
+        "tokens": {"total_tokens": 123},
+    }
+
+    direct_path = tmp_path / "direct.json"
+    direct_path.write_text(json.dumps(bundle, ensure_ascii=False), encoding="utf-8")
+    verdict = reconcile_bundle_file(direct_path)
+    updated = json.loads(direct_path.read_text(encoding="utf-8"))
+    assert verdict == "needs_correction"
+    assert updated["verification"]["verdict"] == "needs_correction"
+    assert updated["tokens"] == {"total_tokens": 123}
+    assert any(
+        w.startswith("swapped_or_invalid_12h_24h")
+        for w in updated["verification"]["deterministic_warnings"]
+    )
+
+    cli_path = tmp_path / "cli.json"
+    cli_path.write_text(json.dumps(bundle, ensure_ascii=False), encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, "-m", "hospital_care_guide.pipelines.fee_verifier", str(cli_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "needs_correction"
+    cli_updated = json.loads(cli_path.read_text(encoding="utf-8"))
+    assert cli_updated["verification"]["verdict"] == "needs_correction"
+    assert cli_updated["tokens"] == {"total_tokens": 123}
+
+    bad_proc = subprocess.run(
+        [sys.executable, "-m", "hospital_care_guide.pipelines.fee_verifier"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_proc.returncode != 0

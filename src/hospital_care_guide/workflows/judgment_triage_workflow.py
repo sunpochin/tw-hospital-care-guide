@@ -131,21 +131,18 @@ else:
     tmp_path = OUT_PATH.with_suffix(".raw.json")
     tmp_path.write_text(json.dumps(triaged_pairs, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    code = "\n".join(
-        [
-            "import json, sys",
-            "from pathlib import Path",
-            "from hospital_care_guide.pipelines.judgment_triage import verify_triage_pairs",
-            "src, dst, max_chars = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3])",
-            "pairs = json.loads(src.read_text(encoding='utf-8'))",
-            "out = [r.model_dump() for r in verify_triage_pairs(pairs, max_chars_analyzed=max_chars)]",
-            "dst.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding='utf-8')",
-            "verified = sum(1 for r in out if r['quote_grounding_verified'])",
-            "print(f'verified={verified}/{len(out)}')",
-        ]
-    )
+    # 透過型別化模組 CLI 執行確定性引句落地驗證，避免內嵌腳本脫離靜態檢查與測試。
     proc = subprocess.run(
-        ["uv", "run", "python", "-c", code, str(tmp_path), str(OUT_PATH), str(MAX_PROMPT_CHARS)],
+        [
+            "uv",
+            "run",
+            "python",
+            "-m",
+            "hospital_care_guide.pipelines.judgment_triage",
+            str(tmp_path),
+            str(OUT_PATH),
+            str(MAX_PROMPT_CHARS),
+        ],
         cwd=str(ROOT),
         capture_output=True,
         text=True,

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -174,3 +175,29 @@ def persist_hospital_failure_bundle(
 
     _atomic_write_json(existing_path, bundle)
     return bundle
+
+
+def reconcile_bundle_file(path: Path) -> str:
+    """讀取暫存 bundle 並就地原子整併確定性檢核結果，回傳最終 verdict。"""
+    bundle = json.loads(path.read_text(encoding="utf-8"))
+    extraction = HospitalFeeExtraction.model_validate(bundle["extraction"])
+    report = FeeVerificationReport.model_validate(bundle["verification"])
+    reconciled = reconcile_fee_verification(extraction, report)
+    # 保留 tokens 等額外欄位，僅更新 verification 區塊後以原子置換寫回。
+    bundle["verification"] = reconciled.model_dump()
+    _atomic_write_json(path, bundle)
+    return reconciled.verdict
+
+
+def _main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="整併 Track A 醫院看護收費 bundle 的確定性合理性檢核與驗證報告。"
+    )
+    parser.add_argument("bundle_path", type=Path, help="待整併的 JSON bundle 檔案路徑")
+    args = parser.parse_args(argv)
+    print(reconcile_bundle_file(args.bundle_path))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

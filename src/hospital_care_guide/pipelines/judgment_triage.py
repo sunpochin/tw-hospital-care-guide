@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import argparse
+import json
+import os
 import re
+import tempfile
+from collections.abc import Sequence
+from pathlib import Path
 
 from hospital_care_guide.pipelines.entity_resolution import normalize_tw_name
 from hospital_care_guide.schemas.entities import CanonicalEntityCluster
@@ -268,3 +274,50 @@ def evaluate_triage_predictions(
         "is_care_negligence_or_breach": _prf(care_tp, care_fp, care_fn),
         "quote_grounding_pass_rate": round(pass_rate, 4),
     }
+
+
+def _atomic_write_json_list(target_path: Path, payload: list[dict]) -> None:
+    """以同目錄暫存檔搭配 os.replace 原子寫入 JSON 陣列，避免中斷覆寫壞既有結果。"""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=target_path.parent,
+        prefix=f".{target_path.stem}.",
+        suffix=".tmp.json",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, ensure_ascii=False, indent=2))
+        os.replace(tmp_path, target_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def verify_triage_file(src: Path, dst: Path, max_chars: int) -> tuple[int, int]:
+    """讀取原始配對 JSON 並驗證寫出至 dst，回傳 (引句落地通過數, 總筆數)。"""
+    pairs = json.loads(src.read_text(encoding="utf-8"))
+    out = [
+        r.model_dump()
+        for r in verify_triage_pairs(pairs, max_chars_analyzed=max_chars)
+    ]
+    _atomic_write_json_list(dst, out)
+    verified = sum(1 for r in out if r["quote_grounding_verified"])
+    return verified, len(out)
+
+
+def _main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="執行 Track B 裁判書分類結果之確定性引句落地與邏輯不變式驗證。"
+    )
+    parser.add_argument("src", type=Path, help="workflow 輸出的原始配對 JSON 路徑")
+    parser.add_argument("dst", type=Path, help="驗證完成後的結果 JSON 輸出路徑")
+    parser.add_argument("max_chars", type=int, help="單次送入模型的判決全文上限字數")
+    args = parser.parse_args(argv)
+    verified, total = verify_triage_file(args.src, args.dst, args.max_chars)
+    print(f"verified={verified}/{total}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

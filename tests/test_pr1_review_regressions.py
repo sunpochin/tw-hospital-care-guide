@@ -385,22 +385,57 @@ def test_cli_enrich_excludes_existing_and_creates_report_dir(
 
 
 def test_workflow_embedded_scripts_compile() -> None:
-    for wf_rel in (
-        "src/hospital_care_guide/workflows/hospital_fee_workflow.py",
-        "src/hospital_care_guide/workflows/judgment_triage_workflow.py",
-    ):
+    expected_modules = {
+        "src/hospital_care_guide/workflows/hospital_fee_workflow.py": (
+            "hospital_care_guide.pipelines.fee_verifier"
+        ),
+        "src/hospital_care_guide/workflows/judgment_triage_workflow.py": (
+            "hospital_care_guide.pipelines.judgment_triage"
+        ),
+    }
+    for wf_rel, expected_module in expected_modules.items():
         src = Path(wf_rel).read_text(encoding="utf-8")
         assert "await " in src
         tree = ast.parse(src.replace("await ", ""))
-        found = False
-        for node in ast.walk(tree):
-            if (
+
+        # 禁止再於 workflow 內透過 code = ... 拼裝內嵌 Python 腳本。
+        assert not any(
+            (
                 isinstance(node, ast.Assign)
                 and any(isinstance(t, ast.Name) and t.id == "code" for t in node.targets)
-                and isinstance(node.value, ast.Call)
+            )
+            or (
+                isinstance(node, ast.AnnAssign)
+                and isinstance(node.target, ast.Name)
+                and node.target.id == "code"
+            )
+            for node in ast.walk(tree)
+        ), f"{wf_rel} 不應保留內嵌 code 腳本變數"
+
+        found_module_call = False
+        for node in ast.walk(tree):
+            if not (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "subprocess"
+                and node.func.attr == "run"
+                and node.args
+                and isinstance(node.args[0], (ast.List, ast.Tuple))
             ):
-                elts = node.value.args[0].elts if node.value.args else []
-                script = "\n".join(e.value for e in elts if isinstance(e, ast.Constant))
-                compile(script, wf_rel, "exec")
-                found = True
-        assert found, f"{wf_rel} 未找到內嵌驗證腳本"
+                continue
+            cmd_elts = [
+                e.value if isinstance(e, ast.Constant) and isinstance(e.value, str) else None
+                for e in node.args[0].elts
+            ]
+            assert "-c" not in cmd_elts, f"{wf_rel} 不應再使用 python -c"
+            for idx in range(len(cmd_elts) - 1):
+                mod = cmd_elts[idx + 1]
+                if (
+                    cmd_elts[idx] == "-m"
+                    and mod is not None
+                    and mod.startswith("hospital_care_guide.pipelines.")
+                    and mod == expected_module
+                ):
+                    found_module_call = True
+        assert found_module_call, f"{wf_rel} 未透過 -m {expected_module} 呼叫模組 CLI"

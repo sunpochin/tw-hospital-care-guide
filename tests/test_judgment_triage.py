@@ -1,6 +1,8 @@
 """測試裁判書 Stage 1 預篩召回率、逐字引句驗證器與 F1 評測工具。"""
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 from hospital_care_guide.connectors.judicial import iter_judgments
@@ -9,6 +11,7 @@ from hospital_care_guide.pipelines.judgment_triage import (
     evaluate_triage_predictions,
     prefilter_judgment,
     verify_judgment_triage_result,
+    verify_triage_file,
     verify_triage_pairs,
 )
 from hospital_care_guide.schemas.entities import CompanyRecord, TenderAward
@@ -171,3 +174,81 @@ def test_verify_triage_pairs_flags_truncated_long_judgment() -> None:
     assert verified[0].needs_manual_review is True
     assert verified[0].quote_grounding_verified is False
     assert any("截斷" in e for e in verified[0].grounding_errors)
+
+
+def test_verify_triage_file_and_module_cli(tmp_path: Path) -> None:
+    good_doc = JudgmentDocument(
+        jid="DOC-OK",
+        full_text="原告 甲 被告 安康照顧服務有限公司 主文 被告應給付。",
+    )
+    bad_doc = JudgmentDocument(
+        jid="DOC-BAD",
+        full_text="原告 乙 被告 康樂股份有限公司 主文 原告之訴駁回。",
+    )
+    pairs = [
+        {
+            "doc": good_doc.model_dump(),
+            "result": JudgmentTriageResult(
+                jid="DOC-OK",
+                is_company_defendant=True,
+                company_role="defendant",
+                is_care_negligence_or_breach=True,
+                dispute_category="care_contract_breach",
+                summary="有效引句",
+                evidence_quotes=[VerbatimQuote(quote="被告 安康照顧服務有限公司", purpose="party_role")],
+                confidence=0.9,
+            ).model_dump(),
+        },
+        {
+            "doc": bad_doc.model_dump(),
+            "result": JudgmentTriageResult(
+                jid="WRONG-ID",
+                is_company_defendant=True,
+                company_role="defendant",
+                is_care_negligence_or_breach=True,
+                dispute_category="care_contract_breach",
+                summary="錯置案件 ID",
+                evidence_quotes=[VerbatimQuote(quote="不存在的捏造引句", purpose="outcome")],
+                confidence=0.5,
+            ).model_dump(),
+        },
+    ]
+
+    src_path = tmp_path / "raw_pairs.json"
+    src_path.write_text(json.dumps(pairs, ensure_ascii=False), encoding="utf-8")
+
+    direct_dst = tmp_path / "nested" / "direct_out.json"
+    verified_count, total_count = verify_triage_file(src_path, direct_dst, 12000)
+    assert (verified_count, total_count) == (1, 2)
+    direct_out = json.loads(direct_dst.read_text(encoding="utf-8"))
+    assert direct_out[0]["quote_grounding_verified"] is True
+    assert direct_out[1]["jid"] == "DOC-BAD"
+    assert direct_out[1]["quote_grounding_verified"] is False
+    assert direct_out[1]["needs_manual_review"] is True
+
+    cli_dst = tmp_path / "cli_out.json"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "hospital_care_guide.pipelines.judgment_triage",
+            str(src_path),
+            str(cli_dst),
+            "12000",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "verified=1/2"
+    cli_out = json.loads(cli_dst.read_text(encoding="utf-8"))
+    assert cli_out == direct_out
+
+    bad_proc = subprocess.run(
+        [sys.executable, "-m", "hospital_care_guide.pipelines.judgment_triage", str(src_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_proc.returncode != 0
