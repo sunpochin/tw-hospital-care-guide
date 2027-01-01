@@ -96,11 +96,11 @@ def test_build_static_site_rejects_unrelated_nonempty_dist_dir(tmp_path: Path) -
 def test_build_static_site_allows_rebuild_with_marker_file(tmp_path: Path) -> None:
     out = tmp_path / "out"
     build_static_site(output_dir=out)
-    assert (out / ".hcg-site-marker").is_file()
+    assert (out / ".hcg-site-marker").read_bytes() == b"tw-hospital-care-guide-static-site\n"
 
     # 第二次建置應識別專屬標記檔並成功原子更新。
     build_static_site(output_dir=out)
-    assert (out / ".hcg-site-marker").is_file()
+    assert (out / ".hcg-site-marker").read_bytes() == b"tw-hospital-care-guide-static-site\n"
     assert (out / "data" / "site_data.json").is_file()
 
 
@@ -122,3 +122,112 @@ def test_build_static_site_rejects_invalid_or_missing_track_b_summary(
     with pytest.raises(ValidationError):
         build_static_site(output_dir=out_invalid, track_b_summary_path=invalid)
     assert not out_invalid.exists()
+
+
+@pytest.mark.parametrize(
+    "marker_content",
+    [
+        None,
+        b"",
+        b"not a generated site marker",
+        b"\xff",
+        b"tw-hospital-care-guide-static-site\r\n",
+        b"tw-hospital-care-guide-static-site\nextra",
+    ],
+)
+def test_build_static_site_rejects_legacy_files_without_exact_marker(
+    tmp_path: Path, marker_content: bytes | None
+) -> None:
+    out = tmp_path / "dist"
+    (out / "data").mkdir(parents=True)
+    files = {
+        "index.html": b"unrelated index",
+        "_headers": b"unrelated headers",
+        "data/site_data.json": b"unrelated data",
+        "unrelated.txt": b"keep me",
+    }
+    if marker_content is not None:
+        files[".hcg-site-marker"] = marker_content
+    for name, content in files.items():
+        (out / name).write_bytes(content)
+
+    with pytest.raises(ValueError, match="未識別為靜態網站產物"):
+        build_static_site(output_dir=out)
+
+    assert {
+        path.relative_to(out).as_posix(): path.read_bytes()
+        for path in out.rglob("*")
+        if path.is_file()
+    } == files
+
+
+def test_build_static_site_rejects_symlink_marker(tmp_path: Path) -> None:
+    out = tmp_path / "dist"
+    out.mkdir()
+    sentinel = out / "unrelated.txt"
+    sentinel.write_bytes(b"keep me")
+    marker_target = tmp_path / "marker"
+    marker_target.write_bytes(b"tw-hospital-care-guide-static-site\n")
+    marker = out / ".hcg-site-marker"
+    try:
+        marker.symlink_to(marker_target)
+    except (OSError, NotImplementedError):
+        pytest.skip("此環境無法建立符號連結")
+
+    with pytest.raises(ValueError, match="未識別為靜態網站產物"):
+        build_static_site(output_dir=out)
+
+    assert sentinel.read_bytes() == b"keep me"
+    assert marker.is_symlink()
+    assert marker.resolve() == marker_target.resolve()
+    assert marker_target.read_bytes() == b"tw-hospital-care-guide-static-site\n"
+
+
+def test_build_static_site_rejects_directory_marker(tmp_path: Path) -> None:
+    out = tmp_path / "dist"
+    marker = out / ".hcg-site-marker"
+    marker.mkdir(parents=True)
+    sentinel = marker / "unrelated.txt"
+    sentinel.write_bytes(b"keep me")
+
+    with pytest.raises(ValueError, match="未識別為靜態網站產物"):
+        build_static_site(output_dir=out)
+
+    assert sentinel.read_bytes() == b"keep me"
+    assert marker.is_dir()
+
+
+def test_build_static_site_allows_empty_output_directory(tmp_path: Path) -> None:
+    out = tmp_path / "dist"
+    out.mkdir()
+
+    build_static_site(output_dir=out)
+
+    assert (out / ".hcg-site-marker").read_bytes() == b"tw-hospital-care-guide-static-site\n"
+    assert (out / "index.html").is_file()
+
+
+def test_build_static_site_rejects_unreadable_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "dist"
+    out.mkdir()
+    marker = out / ".hcg-site-marker"
+    marker.write_bytes(b"tw-hospital-care-guide-static-site\n")
+    sentinel = out / "unrelated.txt"
+    sentinel.write_bytes(b"keep me")
+    original_open = Path.open
+
+    def fail_on_marker(path: Path, *args, **kwargs):
+        if path == marker:
+            raise PermissionError("marker cannot be read")
+        return original_open(path, *args, **kwargs)
+
+    # 模擬讀取權限錯誤，避免依賴執行者（例如 root）的檔案權限。
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", fail_on_marker)
+        with pytest.raises(ValueError, match="未識別為靜態網站產物"):
+            build_static_site(output_dir=out)
+
+    assert sentinel.read_bytes() == b"keep me"
+    assert marker.read_bytes() == b"tw-hospital-care-guide-static-site\n"

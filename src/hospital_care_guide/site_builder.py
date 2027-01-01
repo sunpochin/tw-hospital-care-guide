@@ -233,16 +233,21 @@ def _validate_output_dir(output_dir: Path, protected_paths: list[Path]) -> Path:
     if target.exists():
         if not target.is_dir():
             raise ValueError(f"輸出路徑已存在且非目錄：{target}")
-        is_empty = not any(target.iterdir())
-        is_generated = (target / SITE_MARKER_FILE).is_file() or (
-            (target / "data" / "site_data.json").is_file()
-            and (target / "_headers").is_file()
-            and (target / "index.html").is_file()
-        )
-        if not is_empty and not is_generated:
-            raise ValueError(
-                f"拒絕覆寫非空且未識別為靜態網站產物的目錄：{target}"
-            )
+        if any(target.iterdir()):
+            marker = target / SITE_MARKER_FILE
+            expected = SITE_MARKER_CONTENT.encode("utf-8")
+            is_generated = False
+            try:
+                # 僅接受內容完全吻合的普通檔案，避免誤刪含同名網站檔案的目錄。
+                if not marker.is_symlink() and marker.is_file():
+                    with marker.open("rb") as stream:
+                        is_generated = stream.read(len(expected) + 1) == expected
+            except OSError:
+                pass
+            if not is_generated:
+                raise ValueError(
+                    f"拒絕覆寫非空且未識別為靜態網站產物的目錄：{target}"
+                )
     return target
 
 
@@ -276,8 +281,8 @@ def build_static_site(
             json.dumps(payload, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
-        # 寫入專屬產物標記檔，後續僅憑此標記或完整網站檔案組合判斷可安全覆寫，不再誤信 dist 目錄名稱。
-        (stage_dir / SITE_MARKER_FILE).write_text(SITE_MARKER_CONTENT, encoding="utf-8")
+        # 寫入固定的標記內容，避免不同平台的換行轉換影響下次安全建置。
+        (stage_dir / SITE_MARKER_FILE).write_bytes(SITE_MARKER_CONTENT.encode("utf-8"))
 
         # 必須先通過隱私檢查才發布至目標目錄，確保未通過掃描的產物絕不會落地暴露。
         assert_no_privacy_leaks(stage_dir)
