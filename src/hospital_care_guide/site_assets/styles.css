@@ -322,6 +322,32 @@ a:focus-visible {
   padding-top: 0.65rem;
 }
 
+.card-actions {
+  margin-top: auto;
+  padding-top: 0.55rem;
+  border-top: 1px solid var(--border);
+  display: flex;
+  justify-content: flex-end;
+}
+
+.feedback-link {
+  display: inline-flex;
+  align-items: center;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--primary);
+  text-decoration: none;
+  padding: 0.28rem 0.6rem;
+  border: 1px solid var(--primary-soft);
+  background: #f0fdfa;
+  border-radius: 8px;
+}
+
+.feedback-link:hover {
+  background: var(--primary-soft);
+  text-decoration: underline;
+}
+
 .evidence-drawer summary {
   cursor: pointer;
   font-size: 0.86rem;

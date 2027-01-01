@@ -2,9 +2,21 @@ name: CI
 
 on:
   push:
-    branches: [main, "feat/**"]
+    branches: [main]
+    paths-ignore:
+      - "**.md"
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  # 僅取消非 main 分支的重複執行，避免 PR 連續推播浪費執行時間，同時保留 main 完整驗證紀錄。
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   verify:
@@ -12,13 +24,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install uv
+      - name: Install uv and Python 3.13
         uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-
-      - name: Set up Python 3.13
-        run: uv python install 3.13
+          python-version: "3.13"
 
       - name: Sync dependencies
         run: uv sync --python 3.13 --frozen

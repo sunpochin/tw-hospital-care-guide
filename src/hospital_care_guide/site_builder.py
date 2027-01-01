@@ -9,6 +9,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode, urlsplit
 
 from hospital_care_guide.pipelines.fee_verifier import reconcile_fee_verification
 from hospital_care_guide.schemas.entities import TrackBPublicSummary
@@ -20,6 +21,12 @@ from hospital_care_guide.schemas.hospital_fees import (
 ASSETS_DIR = Path(__file__).resolve().parent / "site_assets"
 SITE_MARKER_FILE = ".hcg-site-marker"
 SITE_MARKER_CONTENT = "tw-hospital-care-guide-static-site\n"
+FEEDBACK_ISSUE_BASE_URL = "https://github.com/sunpochin/tw-hospital-care-guide/issues/new"
+FEEDBACK_ISSUE_TEMPLATE = "hospital-fee.yml"
+# 僅放行靜態卡片使用的公開回報 Issue 模板固定前綴，確保其餘 github.com 與個人帳號仍會被阻斷。
+_ALLOWED_FEEDBACK_ENDPOINT_RE = re.compile(
+    r"https://github\.com/sunpochin/tw-hospital-care-guide/issues/new\?template=hospital-fee\.yml(?=&|[\"'`\s]|$)"
+)
 
 # 採 fail-closed 規則阻斷個人帳號、本機路徑、程式碼倉庫與身分證字號誤入公開頁面。
 FORBIDDEN_LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -65,6 +72,40 @@ def _sanitize_evidence(evidence: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sanitized
 
 
+def _extract_public_source_url(evidence: list[dict[str, Any]]) -> str | None:
+    """從已去識別化證據中取出第一個合法公開 HTTP(S) 網址，排除本機或腳本協定。"""
+    for item in evidence:
+        raw_url = item.get("source_url")
+        if not isinstance(raw_url, str):
+            continue
+        candidate = raw_url.strip()
+        if not candidate or any(ch.isspace() for ch in candidate):
+            continue
+        parsed = urlsplit(candidate)
+        if parsed.scheme.lower() in {"http", "https"} and parsed.netloc:
+            return candidate
+    return None
+
+
+def _build_hospital_feedback_url(
+    *,
+    name: str,
+    hospital_id: str,
+    evidence: list[dict[str, Any]],
+) -> str:
+    """組裝僅含公開醫院資訊的零個資 GitHub Issue 預填連結。"""
+    hospital_label = f"{name} ({hospital_id})"
+    params: dict[str, str] = {
+        "template": FEEDBACK_ISSUE_TEMPLATE,
+        "title": f"[Fee] {hospital_label}",
+        "hospital": hospital_label,
+    }
+    public_source_url = _extract_public_source_url(evidence)
+    if public_source_url is not None:
+        params["source_url"] = public_source_url
+    return f"{FEEDBACK_ISSUE_BASE_URL}?{urlencode(params)}"
+
+
 def build_site_payload(
     targets_path: Path = Path("src/hospital_care_guide/workflows/hospital_targets.json"),
     fees_dir: Path = Path("data/processed/hospital_fees"),
@@ -104,6 +145,7 @@ def build_site_payload(
                 verified_at = None
 
             ext_dict = extraction.model_dump()
+            sanitized_evidence = _sanitize_evidence(ext_dict["evidence"])
             hospitals.append(
                 {
                     "hospital_id": hid,
@@ -122,7 +164,12 @@ def build_site_payload(
                     "isolation_or_special_surcharge": ext_dict["isolation_or_special_surcharge"],
                     "effective_date": ext_dict["effective_date"],
                     "notes": ext_dict["notes"],
-                    "evidence": _sanitize_evidence(ext_dict["evidence"]),
+                    "evidence": sanitized_evidence,
+                    "feedback_url": _build_hospital_feedback_url(
+                        name=target["name"],
+                        hospital_id=hid,
+                        evidence=sanitized_evidence,
+                    ),
                     "verification": {
                         "summary": verif_summary,
                         "verified_at": verified_at,
@@ -157,6 +204,11 @@ def build_site_payload(
                     "effective_date": None,
                     "notes": "尚待後續批次蒐集與獨立驗證官方公告。",
                     "evidence": [],
+                    "feedback_url": _build_hospital_feedback_url(
+                        name=target["name"],
+                        hospital_id=hid,
+                        evidence=[],
+                    ),
                     "verification": None,
                 }
             )
@@ -201,8 +253,13 @@ def assert_no_privacy_leaks(output_dir: Path) -> None:
         if path.suffix.lower() not in TEXT_SUFFIXES and path.name != "_headers":
             continue
         content = path.read_text(encoding="utf-8", errors="replace")
+        # 僅遮罩固定模板前綴以維持前後文邊界，查詢參數仍須完整受隱私規則檢查。
+        scannable = _ALLOWED_FEEDBACK_ENDPOINT_RE.sub(
+            "https://feedback.invalid/issues/new?template=hospital-fee.yml",
+            content,
+        )
         for rule_name, pattern in FORBIDDEN_LEAK_PATTERNS:
-            match = pattern.search(content)
+            match = pattern.search(scannable)
             if match:
                 rel = path.relative_to(output_dir)
                 raise ValueError(
