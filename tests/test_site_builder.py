@@ -2,12 +2,14 @@
 
 import json
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from pydantic import ValidationError
 
 from hospital_care_guide.site_builder import (
     assert_no_privacy_leaks,
+    build_site_payload,
     build_static_site,
 )
 
@@ -50,8 +52,33 @@ def test_build_static_site_outputs_expected_files_and_sanitized_data(
 
     # 不可將本機 artifact_path 輸出到任何公開證據物件。
     for hospital in loaded["hospitals"]:
+        assert "feedback_url" in hospital
+        parsed_feedback = urlsplit(hospital["feedback_url"])
+        assert parsed_feedback.scheme == "https"
+        assert parsed_feedback.netloc == "github.com"
+        assert parsed_feedback.path == "/sunpochin/tw-hospital-care-guide/issues/new"
+        query = parse_qs(parsed_feedback.query)
+        expected_label = f"{hospital['name']} ({hospital['hospital_id']})"
+        assert query["template"] == ["hospital-fee.yml"]
+        assert query["title"] == [f"[Fee] {expected_label}"]
+        assert query["hospital"] == [expected_label]
         for ev in hospital["evidence"]:
             assert "artifact_path" not in ev
+
+    vghtpe_query = parse_qs(urlsplit(by_id["vghtpe"]["feedback_url"]).query)
+    assert vghtpe_query["source_url"] == [by_id["vghtpe"]["evidence"][0]["source_url"]]
+    tsgh_query = parse_qs(urlsplit(by_id["tsgh"]["feedback_url"]).query)
+    assert "source_url" not in tsgh_query
+
+    pending_hospital = next(h for h in loaded["hospitals"] if h["status"] == "pending")
+    pending_query = parse_qs(urlsplit(pending_hospital["feedback_url"]).query)
+    assert "source_url" not in pending_query
+
+    # 確認前端腳本具備外部安全連結屬性，避免退回同分頁或洩漏 opener。
+    app_js = (out / "app.js").read_text(encoding="utf-8")
+    assert "feedback-link" in app_js
+    assert 'feedbackLink.target = "_blank"' in app_js
+    assert 'feedbackLink.rel = "noopener noreferrer"' in app_js
 
     assert loaded["track_b"]["cluster_count"] == 242
     assert loaded["track_b"]["enriched_registry_count"] >= 42
@@ -231,3 +258,107 @@ def test_build_static_site_rejects_unreadable_marker(
 
     assert sentinel.read_bytes() == b"keep me"
     assert marker.read_bytes() == b"tw-hospital-care-guide-static-site\n"
+
+
+def test_feedback_url_encodes_metadata_and_skips_unsafe_source_urls(
+    tmp_path: Path,
+) -> None:
+    targets_path = tmp_path / "targets.json"
+    targets_path.write_text(
+        json.dumps(
+            [
+                {
+                    "hospital_id": "demo_unsafe",
+                    "name": "測試醫院 & 分院=甲",
+                    "level": "區域醫院",
+                    "county": "臺北市",
+                    "official_domain": "example.org.tw",
+                }
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    fees_dir = tmp_path / "fees"
+    fees_dir.mkdir()
+    (fees_dir / "demo_unsafe.json").write_text(
+        json.dumps(
+            {
+                "extraction": {
+                    "hospital_id": "demo_unsafe",
+                    "hospital_name": "測試醫院 & 分院=甲",
+                    "extracted_at": "2026-12-30T00:00:00Z",
+                    "extractor_model": "test",
+                    "evidence": [
+                        {
+                            "source_url": "javascript:alert(1)",
+                            "artifact_type": "html",
+                            "verbatim_quote": "測試引句",
+                        },
+                        {
+                            "source_url": "https://example.org.tw/fees?dept=a&b=1",
+                            "artifact_type": "html",
+                            "verbatim_quote": "測試引句二",
+                        },
+                    ],
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    payload = build_site_payload(targets_path=targets_path, fees_dir=fees_dir)
+    feedback_url = payload["hospitals"][0]["feedback_url"]
+    parsed = urlsplit(feedback_url)
+    # 確保特殊字元與中文已完整進行 URL 編碼，不可直接夾帶未編碼的 & 或空白。
+    assert "測試醫院" not in parsed.query
+    query = parse_qs(parsed.query)
+    assert query["title"] == ["[Fee] 測試醫院 & 分院=甲 (demo_unsafe)"]
+    assert query["hospital"] == ["測試醫院 & 分院=甲 (demo_unsafe)"]
+    assert query["source_url"] == ["https://example.org.tw/fees?dept=a&b=1"]
+
+
+def test_assert_no_privacy_leaks_allows_only_exact_feedback_endpoint(
+    tmp_path: Path,
+) -> None:
+    allowed_dir = tmp_path / "allowed"
+    allowed_dir.mkdir()
+    (allowed_dir / "data.json").write_text(
+        json.dumps(
+            {
+                "feedback_url": (
+                    "https://github.com/sunpochin/tw-hospital-care-guide/issues/new"
+                    "?template=hospital-fee.yml&title=%5BFee%5D+Test+%28demo%29"
+                )
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert_no_privacy_leaks(allowed_dir)
+
+    for idx, (bad_content, expected_rule) in enumerate(
+        [
+            (
+                "https://github.com/sunpochin/tw-hospital-care-guide",
+                "username_sunpochin",
+            ),
+            (
+                "https://github.com/sunpochin/tw-hospital-care-guide/issues/new?template=other.yml",
+                "username_sunpochin",
+            ),
+            (
+                "https://github.com/sunpochin/tw-hospital-care-guide/issues/new?template=hospital-fee.yml&hospital=sunpochin",
+                "username_sunpochin",
+            ),
+            (
+                "https://github.com/sunpochin/tw-hospital-care-guide/issues/new?template=hospital-fee.yml&hospital=A123456789",
+                "roc_national_id",
+            ),
+        ]
+    ):
+        bad_dir = tmp_path / f"bad_{idx}"
+        bad_dir.mkdir()
+        (bad_dir / "data.json").write_text(bad_content, encoding="utf-8")
+        with pytest.raises(ValueError, match=expected_rule):
+            assert_no_privacy_leaks(bad_dir)

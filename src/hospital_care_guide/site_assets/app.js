@@ -274,6 +274,22 @@
         card.appendChild(buildEvidenceDrawer(h));
       }
 
+      // 依後端預先過濾與 URL 編碼的公開回報連結建立外部按鈕，避免前端拼裝造成個資或 XSS 風險。
+      var feedbackHref = safeExternalUrl(h.feedback_url);
+      if (feedbackHref) {
+        var actions = el("div", "card-actions");
+        var feedbackLink = el("a", "feedback-link", "回報更新／更正（GitHub）");
+        feedbackLink.href = feedbackHref;
+        feedbackLink.target = "_blank";
+        feedbackLink.rel = "noopener noreferrer";
+        feedbackLink.setAttribute(
+          "aria-label",
+          "回報或更正 " + h.name + " 收費標準（於新分頁開啟 GitHub）"
+        );
+        actions.appendChild(feedbackLink);
+        card.appendChild(actions);
+      }
+
       list.appendChild(card);
     });
   }
